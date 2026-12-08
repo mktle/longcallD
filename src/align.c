@@ -2876,6 +2876,39 @@ static int deknot_sv_rescue_core(const call_var_opt_t *opt, bam_chunk_t *chunk, 
         }
         if (win_beg < exp_beg) win_beg = exp_beg;
         if (win_end > exp_end) win_end = exp_end;
+        // wide passes: a walk whose deletion run leads from the variant window to the edge of the expanded window
+        // does not span the region (it is truncated, the run is its end gap): committing it would report the gap as
+        // a deletion of about the flank length. drop that walk (the paired passes have their own edge-gap gate)
+        if (!paired && !abort_on_edge && getenv("DK_NO_EDGE_FIX") == NULL) {
+            int n_kept = 0;
+            for (int i = 0; i < rescue_n; ++i) {
+                hts_pos_t wb = win_beg, we = win_end; int edge = 0;
+                for (int iter = 0; iter < 10; ++iter) {
+                    if (!deknot_extend_ref_window(walk_alns + i, exp_beg, &wb, &we)) break;
+                    // (the end-to-end alignment may leave a few aligned columns beyond the gap, at the very edge)
+                    if (wb <= exp_beg + LONGCALLD_DEKNOT_PAIR_EDGE_GAP || we >= exp_end - LONGCALLD_DEKNOT_PAIR_EDGE_GAP) { edge = 1; break; }
+                }
+                if (edge) {
+                    if (LONGCALLD_VERBOSE >= 1)
+                        fprintf(stderr, "DeKnotEdgeDrop %s:%" PRIi64 "-%" PRIi64 " pass=%s walk=%d: deletion run reaches the window edge (%" PRIi64 "-%" PRIi64 ")\n",
+                                chunk->tname, noisy_reg_beg, noisy_reg_end, dk_pass_names[pass], i, wb, we);
+                    free(walk_alns[i].target_aln); walk_alns[i].target_aln = NULL; walk_alns[i].query_aln = NULL; walk_alns[i].aln_len = 0;
+                    continue;
+                }
+                if (n_kept != i) { walk_alns[n_kept] = walk_alns[i]; walk_score[n_kept] = walk_score[i]; walk_alns[i].target_aln = NULL; }
+                n_kept++;
+            }
+            if (n_kept < rescue_n) {
+                rescue_n = n_kept;
+                if (rescue_n <= n_cons_existing) {
+                    for (int i = 0; i < rescue_n; ++i) free(walk_alns[i].target_aln);
+                    dk_stats_add_attempt(chunk, noisy_reg_beg, noisy_reg_end, exp_beg, exp_end, n_reads, n_noisy_reads, subsampled, n_walks, walks_null, demoted, sel, collapsed, asm_secs, pass, rescue_n == 0 ? DK_OUT_HIT_EDGE : DK_OUT_NO_GAIN);
+                    for (int i = 0; i < n_reads; ++i) { free(read_strs[i]); free(read_names[i]); }
+                    free(read_strs); free(read_names); free(read_ids); free(ref_seq);
+                    return -1;
+                }
+            }
+        }
         for (int iter = 0; iter < 10; ++iter) {
             int extended = 0;
             for (int i = 0; i < rescue_n; ++i) extended |= deknot_extend_ref_window(walk_alns + i, exp_beg, &win_beg, &win_end);
@@ -2931,6 +2964,24 @@ static int deknot_sv_rescue_core(const call_var_opt_t *opt, bam_chunk_t *chunk, 
                 walk_alns[1].target_aln = NULL; walk_alns[1].query_aln = NULL; walk_alns[1].aln_len = 0;
                 cons_seqs[1] = NULL; cons_lens[1] = 0;
                 rescue_n = 1; collapsed = 1;
+            }
+        }
+        // the caller's slots hold its own consensus when n_cons_existing >= 1. an attempt that ends without a gain
+        // after this point (two walks collapsed to one, or one demoted for lack of reads) returns -1 but has already
+        // replaced that consensus and its read alignments with the walk's, so "no_gain" regions are in fact called
+        // from the DeKnot walk. with DK_NOGAIN_RESTORE set, the caller's consensus is set aside here and put back
+        // below unless the walks are committed. off by default: on 83 HG002 regions restoring removed 2 FPs and
+        // regained 1 TP but lost 3 TPs and added 1 FP, so it needs a whole-genome evaluation first
+        int n_slot = 1 + n_noisy_reads * 2;
+        aln_str_t *bak_alns[2] = {NULL, NULL}; int *bak_ids[2] = {NULL, NULL}, bak_n[2] = {0, 0};
+        int do_bak = (trim_ok && n_cons_existing >= 1 && getenv("DK_NOGAIN_RESTORE") != NULL); // opt-in: see the note above
+        if (do_bak) {
+            for (int i = 0; i < 2; ++i) {
+                bak_alns[i] = (aln_str_t*)malloc(n_slot * sizeof(aln_str_t));
+                memcpy(bak_alns[i], aln_strs[i], n_slot * sizeof(aln_str_t));
+                for (int j = 0; j < n_slot; ++j) { aln_strs[i][j].target_aln = NULL; aln_strs[i][j].query_aln = NULL; aln_strs[i][j].aln_len = 0; }
+                bak_ids[i] = clu_read_ids[i]; clu_read_ids[i] = NULL;
+                bak_n[i] = clu_n_seqs[i]; clu_n_seqs[i] = 0;
             }
         }
         if (trim_ok) { // hand the trimmed walks to the caller's slots
@@ -3032,8 +3083,21 @@ static int deknot_sv_rescue_core(const call_var_opt_t *opt, bam_chunk_t *chunk, 
         else if (rescue_n == 0) outcome = DK_OUT_NO_SUPPORT;
         else if (rescue_n <= n_cons_existing) outcome = DK_OUT_NO_GAIN;
         else outcome = (rescue_n == 2) ? DK_OUT_COMMIT2 : DK_OUT_COMMIT1;
+        if (do_bak) {
+            int restore = (rescue_n <= n_cons_existing);
+            for (int i = 0; i < 2; ++i) {
+                aln_str_t *drop = restore ? aln_strs[i] : bak_alns[i];
+                for (int j = 0; j < n_slot; ++j) if (drop[j].target_aln != NULL) free(drop[j].target_aln);
+                if (restore) {
+                    memcpy(aln_strs[i], bak_alns[i], n_slot * sizeof(aln_str_t));
+                    if (clu_read_ids[i] != NULL) free(clu_read_ids[i]);
+                    clu_read_ids[i] = bak_ids[i]; clu_n_seqs[i] = bak_n[i];
+                } else if (bak_ids[i] != NULL) free(bak_ids[i]);
+                free(bak_alns[i]);
+            }
+        }
+        if (rescue_n > n_cons_existing || !do_bak) *var_reg_beg = win_beg;
         if (rescue_n <= n_cons_existing) rescue_n = -1;
-        *var_reg_beg = win_beg;
     } else {
         for (int i = 0; i < rescue_n; ++i) {
             if (walk_alns[i].target_aln != NULL) free(walk_alns[i].target_aln);
